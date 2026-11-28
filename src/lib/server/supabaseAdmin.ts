@@ -126,3 +126,35 @@ export async function creditUserCoins(
     return { success: false, error: err.message };
   }
 }
+
+/**
+ * Safely records a failed or cancelled transaction attempt in coin_purchases
+ * for complete accounting and auditability.
+ */
+export async function recordFailedPayment(
+  targetUserId: string | null,
+  gateway: string,
+  orderId: string,
+  reason: string,
+  options?: {
+    usdAmount?: number;
+    buyerUserId?: string | null;
+    metadata?: Record<string, any>;
+  }
+): Promise<void> {
+  try {
+    const supabase = getSupabaseAdmin();
+    await supabase.from('coin_purchases').insert({
+      user_id: targetUserId || null,
+      coins_amount: 0,
+      usd_amount: options?.usdAmount ?? 0,
+      payment_gateway: gateway,
+      payment_status: 'failed',
+      order_id: orderId || `failed_${Date.now()}`,
+      buyer_user_id: options?.buyerUserId || null,
+      metadata: { ...(options?.metadata || {}), failure_reason: reason },
+    });
+  } catch (err) {
+    console.warn('[FAILED TRANSACTION RECORD EXCEPTION]', err);
+  }
+}

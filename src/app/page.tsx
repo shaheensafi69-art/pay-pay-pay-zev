@@ -119,6 +119,8 @@ function ZevPayContent() {
   // Checkout Processing
   const [isProcessing, setIsProcessing] = useState(false);
   const [checkoutComplete, setCheckoutComplete] = useState(false);
+  const [checkoutFailed, setCheckoutFailed] = useState(false);
+  const [failureReason, setFailureReason] = useState('');
   const [purchasedAmount, setPurchasedAmount] = useState(0);
 
   // PWA State
@@ -369,8 +371,16 @@ function ZevPayContent() {
             }
           });
       }
+    } else if (urlStatus === 'cancelled' || urlStatus === 'cancel' || urlStatus === 'failed') {
+      const reasonParam = searchParams.get('reason')?.trim() || '';
+      setFailureReason(
+        urlStatus === 'cancelled' || urlStatus === 'cancel'
+          ? 'Your checkout was cancelled or closed before completion. No funds were debited.'
+          : (reasonParam || 'Payment could not be completed. Please try again or use another payment method.')
+      );
+      setCheckoutFailed(true);
     }
-  }, [urlStatus, urlCoins, urlUid]);
+  }, [urlStatus, urlCoins, urlUid, searchParams]);
 
   // Live Instant Search with Debounce
   useEffect(() => {
@@ -1768,6 +1778,44 @@ function ZevPayContent() {
               style={{ width: '100%', justifyContent: 'center' }}
             >
               <span>Done</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 5b. FAILED / CANCELLED MODAL */}
+      {checkoutFailed && (
+        <div className="zev-modal-backdrop">
+          <div className="zev-modal">
+            <div className="zev-modal-icon" style={{ backgroundColor: '#FEF2F2', color: '#EF4444' }}>
+              <AlertCircle style={{ width: 36, height: 36 }} />
+            </div>
+
+            <h3 style={{ fontSize: 20, fontWeight: 900, color: '#080D1A' }}>Payment Incomplete</h3>
+            <p style={{ fontSize: 13, color: '#64748B', marginTop: 6, lineHeight: 1.5 }}>
+              {failureReason}
+            </p>
+
+            <div style={{ margin: '20px 0', padding: 14, borderRadius: 14, backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#718096' }}>Status:</span>
+                <strong style={{ color: '#EF4444' }}>Not Processed</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#718096' }}>Security Guarantee:</span>
+                <strong style={{ color: '#080D1A' }}>Zero Deductions</strong>
+              </div>
+            </div>
+
+            <button
+              onClick={() => {
+                setCheckoutFailed(false);
+                window.history.replaceState({}, '', window.location.pathname);
+              }}
+              className="zev-checkout-btn"
+              style={{ width: '100%', justifyContent: 'center' }}
+            >
+              <span>Try Again</span>
             </button>
           </div>
         </div>

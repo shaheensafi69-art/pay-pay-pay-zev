@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { creditUserCoins } from '@/lib/server/supabaseAdmin';
+import { creditUserCoins, recordFailedPayment } from '@/lib/server/supabaseAdmin';
 
 export async function POST(req: NextRequest) {
   try {
@@ -94,9 +94,31 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Explicitly reject/ignore failed payments without crediting
+    // Explicitly record and reject failed payments without crediting
     if (event.type === 'payment_intent.payment_failed') {
+      const pi = event.data.object;
       console.warn('[Stripe Webhook] Payment failed for session. No coins credited.');
+      const targetUserId = pi.metadata?.target_user_id || null;
+      const orderId = pi.metadata?.order_id || pi.id;
+      const reason = pi.last_payment_error?.message || 'Payment intent failed';
+      await recordFailedPayment(targetUserId, pi.metadata?.gateway || 'Stripe', orderId, reason, {
+        usdAmount: pi.amount ? pi.amount / 100 : undefined,
+        buyerUserId: pi.metadata?.buyer_user_id || null,
+        metadata: pi.metadata,
+      });
+      return NextResponse.json({ received: true, credited: false });
+    }
+
+    // Record checkout session expired without completion
+    if (event.type === 'checkout.session.expired') {
+      const session = event.data.object;
+      const targetUserId = session.metadata?.target_user_id || session.client_reference_id || null;
+      const orderId = session.metadata?.order_id || session.id;
+      await recordFailedPayment(targetUserId, 'Stripe Checkout', orderId, 'Checkout session expired without payment', {
+        usdAmount: session.amount_total ? session.amount_total / 100 : undefined,
+        buyerUserId: session.metadata?.buyer_user_id || null,
+        metadata: session.metadata,
+      });
       return NextResponse.json({ received: true, credited: false });
     }
 
