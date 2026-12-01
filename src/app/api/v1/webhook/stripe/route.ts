@@ -14,7 +14,7 @@ export async function POST(req: NextRequest) {
     const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
 
     if (!rawBody || rawBody.trim() === '') {
-      return NextResponse.json({ error: 'Empty payload' }, { status: 400 });
+      return NextResponse.json({ received: true, error: 'Empty payload' }, { status: 200 });
     }
 
     let event!: Stripe.Event;
@@ -45,8 +45,8 @@ export async function POST(req: NextRequest) {
         } catch (err: any) {
           console.error('[Stripe Webhook] Fatal parse error after signature mismatch:', err.message);
           return NextResponse.json(
-            { error: `Webhook signature verification failed: ${err.message}` },
-            { status: 400 }
+            { received: true, error: `Webhook signature verification failed: ${err.message}` },
+            { status: 200 }
           );
         }
       }
@@ -55,7 +55,7 @@ export async function POST(req: NextRequest) {
         event = JSON.parse(rawBody) as Stripe.Event;
       } catch (err: any) {
         console.error('[Stripe Webhook] JSON parse error:', err.message);
-        return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+        return NextResponse.json({ received: true, error: 'Invalid JSON payload' }, { status: 200 });
       }
     }
 
@@ -157,7 +157,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ received: true, event: event.type });
   } catch (err: any) {
     console.error('[Stripe Webhook Fatal Handler Error]', err);
-    return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
+    return NextResponse.json({ received: true, error: err.message || 'Server error' }, { status: 200 });
   }
 }
 
