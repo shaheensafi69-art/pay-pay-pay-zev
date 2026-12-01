@@ -1,44 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server';
-import crypto from 'crypto';
+import Stripe from 'stripe';
 import { creditUserCoins, recordFailedPayment } from '@/lib/server/supabaseAdmin';
+
+const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+const stripe = new Stripe(stripeSecretKey, {
+  apiVersion: '2025-01-27.acacia' as any,
+});
 
 export async function POST(req: NextRequest) {
   try {
     const rawBody = await req.text();
     const sigHeader = req.headers.get('stripe-signature');
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
 
-    // 1. Cryptographic Signature Verification
+    if (!rawBody || rawBody.trim() === '') {
+      return NextResponse.json({ error: 'Empty payload' }, { status: 400 });
+    }
+
+    let event: Stripe.Event;
+
+    // 1. Official Cryptographic Signature Verification
     if (webhookSecret && sigHeader) {
       try {
-        const parts = sigHeader.split(',').reduce((acc: any, part) => {
-          const [key, val] = part.split('=');
-          acc[key.trim()] = val?.trim();
-          return acc;
-        }, {});
-
-        const timestamp = parts['t'];
-        const signature = parts['v1'];
-        const expectedSig = crypto
-          .createHmac('sha256', webhookSecret)
-          .update(`${timestamp}.${rawBody}`, 'utf8')
-          .digest('hex');
-
-        if (signature !== expectedSig) {
-          console.error('[Stripe Webhook] Invalid signature match.');
-          return NextResponse.json({ error: 'Signature verification failed' }, { status: 400 });
-        }
-      } catch (err) {
-        console.error('[Stripe Webhook] Verification error:', err);
-        return NextResponse.json({ error: 'Signature verification failed' }, { status: 400 });
+        event = stripe.webhooks.constructEvent(rawBody, sigHeader, webhookSecret);
+      } catch (err: any) {
+        console.error('[Stripe Webhook] Signature verification failed:', err.message);
+        return NextResponse.json(
+          { error: `Webhook signature verification failed: ${err.message}` },
+          { status: 400 }
+        );
+      }
+    } else {
+      try {
+        event = JSON.parse(rawBody) as Stripe.Event;
+      } catch (err: any) {
+        console.error('[Stripe Webhook] JSON parse error:', err.message);
+        return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
       }
     }
 
-    const event = JSON.parse(rawBody);
+    console.log(`[Stripe Webhook] Received valid event: ${event.type} (${event.id})`);
 
-    // 2. Handle Stripe Checkout Session completed
-    if (event.type === 'checkout.session.completed') {
-      const session = event.data.object;
+    // 2. Handle Stripe Checkout Session completed / async payment succeeded
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+      const session = event.data.object as Stripe.Checkout.Session;
 
       // STRICT CHECK: Payment must be fully paid!
       if (session.payment_status !== 'paid') {
@@ -56,18 +61,21 @@ export async function POST(req: NextRequest) {
         const result = await creditUserCoins(targetUserId, coinsToAdd, 'Stripe Checkout', orderId, {
           usdAmount,
           buyerUserId,
-          metadata: session.metadata,
+          metadata: session.metadata as Record<string, any> || undefined,
         });
+
         if (result.success) {
+          console.log(`[Stripe Webhook] Successfully credited ${coinsToAdd} coins to ${targetUserId}. Order: ${orderId}`);
           return NextResponse.json({ received: true, credited: true, newBalance: result.newBalance });
         }
+        console.error(`[Stripe Webhook] Failed to credit coins to ${targetUserId}:`, result.error);
         return NextResponse.json({ received: true, credited: false, error: result.error });
       }
     }
 
-    // 3. Handle Stripe PaymentIntent succeeded (used by Express Checkout: Apple Pay, Google Pay, Link, Amazon Pay)
+    // 3. Handle Stripe PaymentIntent succeeded (used by Apple Pay, Google Pay, Link, Amazon Pay, Cards)
     if (event.type === 'payment_intent.succeeded') {
-      const pi = event.data.object;
+      const pi = event.data.object as Stripe.PaymentIntent;
 
       if (pi.status !== 'succeeded') {
         console.warn(`[Stripe Webhook] PaymentIntent received but status is '${pi.status}'. No coins credited.`);
@@ -85,46 +93,50 @@ export async function POST(req: NextRequest) {
         const result = await creditUserCoins(targetUserId, coinsToAdd, gatewayLabel, orderId, {
           usdAmount,
           buyerUserId,
-          metadata: pi.metadata,
+          metadata: pi.metadata as Record<string, any> || undefined,
         });
+
         if (result.success) {
+          console.log(`[Stripe Webhook] Successfully credited ${coinsToAdd} coins via PaymentIntent to ${targetUserId}. Order: ${orderId}`);
           return NextResponse.json({ received: true, credited: true, newBalance: result.newBalance });
         }
+        console.error(`[Stripe Webhook] Failed to credit coins via PaymentIntent to ${targetUserId}:`, result.error);
         return NextResponse.json({ received: true, credited: false, error: result.error });
       }
     }
 
-    // Explicitly record and reject failed payments without crediting
-    if (event.type === 'payment_intent.payment_failed') {
-      const pi = event.data.object;
-      console.warn('[Stripe Webhook] Payment failed for session. No coins credited.');
-      const targetUserId = pi.metadata?.target_user_id || null;
-      const orderId = pi.metadata?.order_id || pi.id;
-      const reason = pi.last_payment_error?.message || 'Payment intent failed';
-      await recordFailedPayment(targetUserId, pi.metadata?.gateway || 'Stripe', orderId, reason, {
-        usdAmount: pi.amount ? pi.amount / 100 : undefined,
-        buyerUserId: pi.metadata?.buyer_user_id || null,
-        metadata: pi.metadata,
+    // 4. Handle failed payments (PaymentIntent failed or Checkout async failed)
+    if (event.type === 'payment_intent.payment_failed' || event.type === 'checkout.session.async_payment_failed') {
+      const pi = event.data.object as (Stripe.PaymentIntent | Stripe.Checkout.Session);
+      console.warn(`[Stripe Webhook] Payment failed event received (${event.type}). No coins credited.`);
+      const targetUserId = (pi.metadata?.target_user_id as string) || (pi as any).client_reference_id || null;
+      const orderId = (pi.metadata?.order_id as string) || pi.id;
+      const reason = (pi as any).last_payment_error?.message || 'Payment intent failed';
+      await recordFailedPayment(targetUserId, (pi.metadata?.gateway as string) || 'Stripe', orderId, reason, {
+        usdAmount: (pi as any).amount ? (pi as any).amount / 100 : ((pi as any).amount_total ? (pi as any).amount_total / 100 : undefined),
+        buyerUserId: (pi.metadata?.buyer_user_id as string) || null,
+        metadata: pi.metadata as Record<string, any> || undefined,
       });
       return NextResponse.json({ received: true, credited: false });
     }
 
-    // Record checkout session expired without completion
+    // 5. Record checkout session expired without completion
     if (event.type === 'checkout.session.expired') {
-      const session = event.data.object;
+      const session = event.data.object as Stripe.Checkout.Session;
       const targetUserId = session.metadata?.target_user_id || session.client_reference_id || null;
       const orderId = session.metadata?.order_id || session.id;
       await recordFailedPayment(targetUserId, 'Stripe Checkout', orderId, 'Checkout session expired without payment', {
         usdAmount: session.amount_total ? session.amount_total / 100 : undefined,
         buyerUserId: session.metadata?.buyer_user_id || null,
-        metadata: session.metadata,
+        metadata: session.metadata as Record<string, any> || undefined,
       });
       return NextResponse.json({ received: true, credited: false });
     }
 
-    return NextResponse.json({ received: true });
+    // For any other event, return 200 immediately to Stripe
+    return NextResponse.json({ received: true, event: event.type });
   } catch (err: any) {
-    console.error('[Stripe Webhook Handler Error]', err);
+    console.error('[Stripe Webhook Fatal Handler Error]', err);
     return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
   }
 }
