@@ -140,3 +140,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: err.message || 'Server error' }, { status: 500 });
   }
 }
+
+export async function GET() {
+  return NextResponse.json({ status: 'active', service: 'ZEV Pay Stripe Webhook Handler' }, { status: 200 });
+}
+
+export async function HEAD() {
+  return new NextResponse(null, { status: 200 });
+}
