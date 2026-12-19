@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Stripe from 'stripe';
-import { creditUserCoins, recordFailedPayment } from '@/lib/server/supabaseAdmin';
+import { creditUserCoins, getSupabaseAdmin, recordFailedPayment } from '@/lib/server/supabaseAdmin';
 
 const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
 const stripe = new Stripe(stripeSecretKey, {
@@ -38,17 +38,11 @@ export async function POST(req: NextRequest) {
       }
 
       if (!verified) {
-        // Fallback: Parse body if signature verification fails in dev or misconfigured proxy
-        try {
-          event = JSON.parse(rawBody) as Stripe.Event;
-          console.warn('[Stripe Webhook] Signature verification failed on all secrets, parsed JSON body as fallback:', event.type);
-        } catch (err: any) {
-          console.error('[Stripe Webhook] Fatal parse error after signature mismatch:', err.message);
-          return NextResponse.json(
-            { received: true, error: `Webhook signature verification failed: ${err.message}` },
-            { status: 200 }
-          );
-        }
+        console.error('[Stripe Webhook] Signature verification failed on all configured secrets.');
+        return NextResponse.json(
+          { received: false, error: 'Invalid Stripe webhook signature' },
+          { status: 400 }
+        );
       }
     } else {
       try {
@@ -140,7 +134,61 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ received: true, credited: false });
     }
 
-    // 5. Record checkout session expired without completion
+    // 5. Record canceled PaymentIntent
+    if (event.type === 'payment_intent.canceled') {
+      const pi = event.data.object as Stripe.PaymentIntent;
+      const orderId = (pi.metadata?.order_id as string) || pi.id;
+      try {
+        const supabase = getSupabaseAdmin();
+        await supabase
+          .from('coin_purchases')
+          .update({ payment_status: 'canceled' })
+          .eq('order_id', orderId)
+          .eq('payment_status', 'pending');
+      } catch (err) {
+        console.warn('[Stripe Webhook] Cancel update notice:', err);
+      }
+      return NextResponse.json({ received: true, credited: false });
+    }
+
+    // 6. Record refunds and disputes for auditability & reconciliation
+    if (event.type === 'charge.refunded') {
+      const charge = event.data.object as Stripe.Charge;
+      const piId = typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
+      const orderId = (charge.metadata?.order_id as string) || piId || charge.id;
+      try {
+        const supabase = getSupabaseAdmin();
+        await supabase
+          .from('coin_purchases')
+          .update({
+            payment_status: 'refunded',
+            metadata: { ...(charge.metadata || {}), refunded_amount: charge.amount_refunded / 100 },
+          })
+          .eq('order_id', orderId);
+      } catch (err) {
+        console.warn('[Stripe Webhook] Refund update notice:', err);
+      }
+      return NextResponse.json({ received: true, refunded: true });
+    }
+
+    if (event.type === 'charge.dispute.created') {
+      const dispute = event.data.object as Stripe.Dispute;
+      const piId = typeof dispute.payment_intent === 'string' ? dispute.payment_intent : dispute.payment_intent?.id;
+      try {
+        const supabase = getSupabaseAdmin();
+        if (piId) {
+          await supabase
+            .from('coin_purchases')
+            .update({ payment_status: 'disputed' })
+            .contains('metadata', { payment_intent_id: piId });
+        }
+      } catch (err) {
+        console.warn('[Stripe Webhook] Dispute update notice:', err);
+      }
+      return NextResponse.json({ received: true, disputed: true });
+    }
+
+    // 7. Record checkout session expired without completion
     if (event.type === 'checkout.session.expired') {
       const session = event.data.object as Stripe.Checkout.Session;
       const targetUserId = session.metadata?.target_user_id || session.client_reference_id || null;
