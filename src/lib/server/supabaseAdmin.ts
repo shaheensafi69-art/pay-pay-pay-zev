@@ -45,10 +45,29 @@ export async function creditUserCoins(
     return { success: false, error: 'Invalid user or coin amount' };
   }
 
-  // Idempotency check: prevent duplicate credit
-  if (orderId && processedTransactions.has(orderId)) {
-    console.log(`[IDEMPOTENCY] Order ${orderId} has already been credited. Skipping duplicate.`);
-    return { success: true };
+  // 1. Durable DB Idempotency check: prevent duplicate credit across serverless restarts
+  if (orderId) {
+    if (processedTransactions.has(orderId)) {
+      console.log(`[IDEMPOTENCY] Order ${orderId} already in memory cache. Skipping duplicate.`);
+      return { success: true };
+    }
+    try {
+      const supabaseCheck = getSupabaseAdmin();
+      const { data: existingCompleted } = await supabaseCheck
+        .from('coin_purchases')
+        .select('id, payment_status')
+        .eq('order_id', orderId)
+        .eq('payment_status', 'completed')
+        .maybeSingle();
+
+      if (existingCompleted) {
+        processedTransactions.add(orderId);
+        console.log(`[IDEMPOTENCY] Order ${orderId} already completed in DB. Skipping duplicate.`);
+        return { success: true };
+      }
+    } catch (checkErr) {
+      console.warn('[IDEMPOTENCY DB CHECK NOTICE]', checkErr);
+    }
   }
 
   try {
@@ -80,19 +99,40 @@ export async function creditUserCoins(
       return { success: false, error: updateErr.message };
     }
 
-    // 3. Automatically record purchase transaction under recipient user
+    // 3. Automatically record or finalize purchase transaction under recipient user
     const usdAmount = options?.usdAmount ?? (coinsToAdd * 0.01414);
     try {
-      await supabase.from('coin_purchases').insert({
-        user_id: targetUserId,
-        coins_amount: coinsToAdd,
-        usd_amount: usdAmount,
-        payment_gateway: gateway,
-        payment_status: 'completed',
-        order_id: orderId || `order_${Date.now()}`,
-        buyer_user_id: options?.buyerUserId || null,
-        metadata: options?.metadata || {},
-      });
+      const resolvedOrderId = orderId || `order_${Date.now()}`;
+      const { data: existingPending } = await supabase
+        .from('coin_purchases')
+        .select('id')
+        .eq('order_id', resolvedOrderId)
+        .eq('payment_status', 'pending')
+        .maybeSingle();
+
+      if (existingPending?.id) {
+        await supabase
+          .from('coin_purchases')
+          .update({
+            payment_status: 'completed',
+            payment_gateway: gateway,
+            usd_amount: usdAmount,
+            coins_amount: coinsToAdd,
+            metadata: options?.metadata || {},
+          })
+          .eq('id', existingPending.id);
+      } else {
+        await supabase.from('coin_purchases').insert({
+          user_id: targetUserId,
+          coins_amount: coinsToAdd,
+          usd_amount: usdAmount,
+          payment_gateway: gateway,
+          payment_status: 'completed',
+          order_id: resolvedOrderId,
+          buyer_user_id: options?.buyerUserId || null,
+          metadata: options?.metadata || {},
+        });
+      }
     } catch (insertErr) {
       console.warn('[TRANSACTION RECORD EXCEPTION]', insertErr);
     }
