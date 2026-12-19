@@ -110,6 +110,32 @@ export async function POST(req: NextRequest) {
           metadata: pi.metadata as Record<string, any> || undefined,
         });
 
+        // Save tokenized Stripe PaymentMethod if user opted in
+        if (pi.metadata?.save_card === 'true' && pi.payment_method && pi.customer) {
+          try {
+            const pmId = typeof pi.payment_method === 'string' ? pi.payment_method : pi.payment_method.id;
+            const custId = typeof pi.customer === 'string' ? pi.customer : pi.customer.id;
+            const pm = await stripe.paymentMethods.retrieve(pmId);
+            if (pm?.card) {
+              const supabase = getSupabaseAdmin();
+              await supabase.from('saved_payment_methods').upsert(
+                {
+                  user_id: targetUserId,
+                  stripe_customer_id: custId,
+                  stripe_payment_method_id: pm.id,
+                  brand: pm.card.brand || 'card',
+                  last4: pm.card.last4 || '0000',
+                  exp_month: pm.card.exp_month || 1,
+                  exp_year: pm.card.exp_year || 2030,
+                },
+                { onConflict: 'stripe_payment_method_id' }
+              );
+            }
+          } catch (saveErr) {
+            console.warn('[Stripe Webhook] Save card notice:', saveErr);
+          }
+        }
+
         if (result.success) {
           console.log(`[Stripe Webhook] Successfully credited ${coinsToAdd} coins via PaymentIntent to ${targetUserId}. Order: ${orderId}`);
           return NextResponse.json({ received: true, credited: true, newBalance: result.newBalance });
